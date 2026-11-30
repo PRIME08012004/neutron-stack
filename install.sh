@@ -3,7 +3,7 @@
 #  Neutron Stack installer  -  ONE file, ONE command.
 #
 #  Sets up, on a fresh Debian/Ubuntu/Raspberry Pi OS or Fedora/RHEL machine:
-#    nginx (:80)  ->  Grafana 11.1.3 (:3000, localhost only)
+#    nginx (:80)  ->  Grafana 11.1.3 (:3000, all networks)
 #                 ->  /dm/  ->  Device Manager Flask app (:2999, localhost only)
 #    + Telegraf, the "Device Manager" Grafana sidebar plugin, systemd services.
 #
@@ -11,6 +11,7 @@
 #      sudo ./install.sh                # install or update everything
 #      sudo ./install.sh --auth-gate    # also require a Grafana login for /dm/
 #      sudo ./install.sh --no-branding  # keep stock Grafana UI files
+#      sudo ./install.sh --local-only   # Grafana :3000 only on this machine (default: all networks)
 #  Re-running is safe: it updates instead of reinstalling.
 # =============================================================================
 set -Eeuo pipefail
@@ -26,6 +27,7 @@ TELEGRAF_VERSION="${TELEGRAF_VERSION:-1.32.3}"
 HTTP_PORT="${HTTP_PORT:-80}"
 DM_PORT=2999
 GRAFANA_PORT=3000
+GRAFANA_BIND="${GRAFANA_BIND:-0.0.0.0}"   # 0.0.0.0 = reachable from any network; --local-only = 127.0.0.1
 PLUGIN_ID="neutron-devicemanager-app"
 NGINX_CONF="${NGINX_CONF:-/etc/nginx/conf.d/neutron.conf}"
 AUTH_GATE=0
@@ -46,7 +48,7 @@ die()  { echo "  ${R}✘ $*${N}" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 trap 'die "Failed at line $LINENO. Full log: /var/log/neutron-install.log"' ERR
 
-usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 
 # ---- 0. preflight ------------------------------------------------------------
 detect_platform() {
@@ -238,7 +240,7 @@ PY
   cat >> "$GF_INI" <<INI
 # >>> neutron-stack >>>
 [server]
-http_addr = 127.0.0.1
+http_addr = $GRAFANA_BIND
 http_port = $GRAFANA_PORT
 
 [plugins]
@@ -336,13 +338,23 @@ PY
 
 # ---- 6. firewall / SELinux (Fedora/RHEL only, best effort) -------------------
 open_system_policy() {
-  [[ $PM == apt ]] && return 0
+  local open_gf=0; [[ "$GRAFANA_BIND" == "0.0.0.0" ]] && open_gf=1
+  # Ubuntu/Debian: ufw (only touched if it is already active)
+  if have ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow "${HTTP_PORT}/tcp" >/dev/null
+    if (( open_gf )); then ufw allow "${GRAFANA_PORT}/tcp" >/dev/null; fi
+    ok "ufw: opened port ${HTTP_PORT}$( ((open_gf)) && echo " and ${GRAFANA_PORT}")"
+  fi
+  if [[ $PM == apt ]]; then return 0; fi
+  # Fedora/RHEL: SELinux + firewalld
   if have getenforce && [[ "$(getenforce)" == Enforcing ]] && have setsebool; then
     setsebool -P httpd_can_network_connect 1 && ok "SELinux: nginx may proxy to local ports"
   fi
   if have firewall-cmd && systemctl is-active --quiet firewalld; then
-    firewall-cmd --permanent --add-port="${HTTP_PORT}/tcp" >/dev/null && firewall-cmd --reload >/dev/null \
-      && ok "firewalld: port ${HTTP_PORT} opened"
+    firewall-cmd --permanent --add-port="${HTTP_PORT}/tcp" >/dev/null
+    if (( open_gf )); then firewall-cmd --permanent --add-port="${GRAFANA_PORT}/tcp" >/dev/null; fi
+    firewall-cmd --reload >/dev/null
+    ok "firewalld: ports opened"
   fi
 }
 
@@ -368,6 +380,9 @@ start_and_verify() {
   local port_part=""; [[ "$HTTP_PORT" != 80 ]] && port_part=":$HTTP_PORT"
   echo
   echo "${B}${G}Done.${N}  Open:  ${B}http://${ip}${port_part}/${N}"
+  if [[ "$GRAFANA_BIND" == "0.0.0.0" ]]; then
+    echo "  Grafana directly:           http://${ip}:${GRAFANA_PORT}/   (Grafana only; Device Manager needs the address above)"
+  fi
   echo "  Grafana login (first time): admin / admin  (you will be asked to change it)"
   echo "  Device Manager:             sidebar -> Dashboards -> Device Manager   (or http://${ip}${port_part}/dm/)"
   echo "  License:                    plug in the NEU159 USB; the page activates it automatically"
@@ -379,6 +394,7 @@ main() {
     case "$a" in
       --auth-gate)   AUTH_GATE=1 ;;
       --no-branding) BRANDING=0 ;;
+      --local-only)  GRAFANA_BIND=127.0.0.1 ;;
       -h|--help)     usage ;;
       *) die "Unknown option: $a" ;;
     esac
